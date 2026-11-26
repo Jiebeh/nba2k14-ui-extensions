@@ -1,0 +1,12 @@
+[workspace]
+members = [
+    "crates/win32-ffi",
+    "crates/core",
+    "sdk/rust",
+]
+resolver = "2"
+
+[profile.release]
+opt-level = 3
+panic = "abort"
+strip = "symbols"

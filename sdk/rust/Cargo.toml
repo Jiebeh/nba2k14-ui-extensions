@@ -1,0 +1,8 @@
+[package]
+name = "nba-menu-hook-sdk"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+description = "Open-source Rust plugin SDK for NBA 2K14 UI Extensions (menu_hook_core.asi, ABI v4)"
+
+[dependencies]

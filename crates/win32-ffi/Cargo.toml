@@ -1,0 +1,8 @@
+[package]
+name = "nba-win32-ffi"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+path = "src/lib.rs"

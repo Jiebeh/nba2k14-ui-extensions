@@ -1,0 +1,12 @@
+[package]
+name = "nba-menu-hook-core"
+version = "1.0.0"
+edition = "2021"
+license = "MIT"
+
+[lib]
+name = "menu_hook_core"
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nba-win32-ffi = { path = "../win32-ffi" }

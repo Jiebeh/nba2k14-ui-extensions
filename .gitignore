@@ -1,0 +1,7 @@
+/target/
+/dist/
+**/*.asi
+**/*.dll
+**/*.log
+**/*.ini
+**/*.pdb
