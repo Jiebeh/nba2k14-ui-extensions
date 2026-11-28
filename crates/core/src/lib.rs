@@ -6,6 +6,7 @@ pub mod vcui_inject;
 pub mod config;
 pub mod ffi;
 pub mod flyout;
+pub mod gooey_menu;
 
 use nba_win32_ffi as win;
 use std::ffi::c_void;
@@ -790,11 +791,11 @@ unsafe fn register_intro_options() {
         // ABOUT Modal, Changelog Modal & Hook Status Modal
         insert_str(
             0x88880200,
-            "UI EXTENSIONS\n\nCore menu framework that lets NBA 2K14 mods add native in-game menus, settings, and dialogs seamlessly.\n\nVersion 1.0.0",
+            "UI EXTENSIONS\n\nCore menu framework that lets NBA 2K14 mods add native in-game menus, settings, and dialogs seamlessly.\n\nVersion 1.2.0",
         );
         insert_str(
             0x88880201,
-            "UI EXTENSIONS - CHANGELOG (v1.0.0)\n\n- Native OPTIONS > HOOKS flyout with CONFIG on top and ABOUT on bottom\n- Native toggles, sliders, choices, headers, pickers & stacked modals\n- Player Editor custom category injection with live toggle & INI persistence\n- Centralized collision-free ID allocator (ABI v4) & C/Rust Plugin SDK",
+            "UI EXTENSIONS - CHANGELOG (v1.2.0)\n\n- Runtime Gooey menu injection API (add_gooey_menu_item / 0x00B36C80 lookup detour & 0x00B36B50 return)\n- Full XInput (Start/A/B) & DirectInput (joyGetPosEx) controller support on custom & hook config screens\n- Bypassed Main Menu flyout when pressing 1/Num1/Esc from Gooey-launched & pre-game config screens",
         );
         insert_str(
             0x88880202,
@@ -888,10 +889,10 @@ unsafe fn register_intro_options() {
     }
 }
 
-win::declare_slam_mod!("menu_hook_core", "1.0.0", "Jiebeh");
+win::declare_slam_mod!("menu_hook_core", "1.2.0", "Jiebeh");
 
 fn init_menu_hook_core(module: win::Handle) {
-    win::slam::log_msg("Initializing UI Extensions (menu_hook_core) v1.0.0");
+    win::slam::log_msg("Initializing UI Extensions (menu_hook_core) v1.2.0");
     unsafe {
         start(module);
     }

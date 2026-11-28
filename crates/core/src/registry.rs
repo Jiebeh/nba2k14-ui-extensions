@@ -139,12 +139,22 @@ pub struct CustomHeaderData {
 unsafe impl Send for CustomHeaderData {}
 unsafe impl Sync for CustomHeaderData {}
 
+pub struct ScreenOpenCallback {
+    pub screen_id: u32,
+    pub user_data: *mut c_void,
+    pub callback: extern "C" fn(*mut c_void),
+}
+
+unsafe impl Send for ScreenOpenCallback {}
+unsafe impl Sync for ScreenOpenCallback {}
+
 pub struct MenuRegistry {
     pub toggles: Vec<CustomToggleData>,
     pub sliders: Vec<CustomSliderData>,
     pub choices: Vec<CustomChoiceData>,
     pub pickers: Vec<CustomPickerData>,
     pub headers: Vec<CustomHeaderData>,
+    pub screen_open_callbacks: Vec<ScreenOpenCallback>,
     pub labels: HashMap<u32, Vec<u16>>,
     pub visibility: HashMap<u32, bool>,
     pub slider_overrides: HashMap<u32, SliderBounds>,
@@ -172,6 +182,7 @@ pub fn registry() -> &'static Mutex<MenuRegistry> {
             choices: Vec::new(),
             pickers: Vec::new(),
             headers: Vec::new(),
+            screen_open_callbacks: Vec::new(),
             labels: HashMap::new(),
             visibility: HashMap::new(),
             slider_overrides: HashMap::new(),

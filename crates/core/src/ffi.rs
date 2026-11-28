@@ -209,6 +209,85 @@ pub unsafe extern "C" fn nba2k14_menu_register_choice(desc: *const NativeChoiceD
 }
 
 #[no_mangle]
+pub unsafe extern "C" fn nba2k14_menu_update_choice_items(
+    option_id: u32,
+    choice_count: usize,
+    choices_utf16: *const *const u16,
+) -> bool {
+    if option_id == 0 || choice_count == 0 || choices_utf16.is_null() {
+        return false;
+    }
+
+    let choices_ptrs = std::slice::from_raw_parts(choices_utf16, choice_count);
+    let mut new_choices = Vec::with_capacity(choice_count);
+    for &ptr in choices_ptrs.iter() {
+        if ptr.is_null() {
+            continue;
+        }
+        let mut len = 0;
+        while *ptr.add(len) != 0 {
+            len += 1;
+        }
+        let slice = std::slice::from_raw_parts(ptr, len + 1);
+        new_choices.push(slice.to_vec());
+    }
+    if new_choices.is_empty() {
+        return false;
+    }
+
+    let mut reg = registry().lock().unwrap();
+    let Some(choice_idx) = reg.choices.iter().position(|c| c.option_id == option_id) else {
+        return false;
+    };
+    if reg.choices[choice_idx].choices == new_choices {
+        return true;
+    }
+
+    let mut new_hashes = Vec::with_capacity(new_choices.len());
+    let mut labels_to_insert = Vec::new();
+    {
+        let old_choices = &reg.choices[choice_idx].choices;
+        let old_hashes = &reg.choices[choice_idx].choice_hashes;
+        for w in &new_choices {
+            if let Some(pos) = old_choices.iter().position(|existing| existing == w) {
+                if let Some(&h) = old_hashes.get(pos) {
+                    new_hashes.push(h);
+                    continue;
+                }
+            }
+            let h = alloc_choice_hash();
+            new_hashes.push(h);
+            labels_to_insert.push((h, w.clone()));
+        }
+    }
+
+    for (h, w) in labels_to_insert {
+        reg.labels.insert(h, w);
+    }
+    reg.choices[choice_idx].choices = new_choices;
+    reg.choices[choice_idx].choice_hashes = new_hashes;
+    true
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nba2k14_menu_register_screen_open_callback(
+    screen_id: u32,
+    user_data: *mut c_void,
+    callback: extern "C" fn(*mut c_void),
+) -> bool {
+    if screen_id == 0 {
+        return false;
+    }
+    let mut reg = registry().lock().unwrap();
+    reg.screen_open_callbacks.push(ScreenOpenCallback {
+        screen_id,
+        user_data,
+        callback,
+    });
+    true
+}
+
+#[no_mangle]
 pub unsafe extern "C" fn nba2k14_menu_register_header(desc: *const NativeHeaderDesc) -> bool {
     if desc.is_null() {
         return false;
@@ -452,6 +531,26 @@ pub unsafe extern "C" fn nba2k14_menu_alloc_screen_id(
         return 0;
     }
     alloc_screen_id(plugin, screen)
+}
+
+#[no_mangle]
+pub unsafe extern "C" fn nba2k14_menu_register_gooey_menu_item(
+    movie_id: u32,
+    insert_before_label_hash: u32,
+    label_utf16: *const u16,
+    label_len: usize,
+    target_screen_id: u32,
+) -> bool {
+    if label_utf16.is_null() || label_len == 0 {
+        return false;
+    }
+    let slice = std::slice::from_raw_parts(label_utf16, label_len);
+    crate::gooey_menu::register_gooey_menu_item(
+        movie_id,
+        insert_before_label_hash,
+        slice,
+        target_screen_id,
+    )
 }
 
 #[no_mangle]

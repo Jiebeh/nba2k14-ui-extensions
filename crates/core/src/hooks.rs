@@ -18,12 +18,43 @@ static CUSTOM_CONFIG_USER_DATA: AtomicUsize = AtomicUsize::new(0);
 static CUSTOM_CONFIG_ON_CONFIRM: AtomicUsize = AtomicUsize::new(0);
 static CUSTOM_CONFIG_ON_CANCEL: AtomicUsize = AtomicUsize::new(0);
 static CUSTOM_CONFIG_ENTER_DOWN: AtomicBool = AtomicBool::new(false);
+static GOOEY_CFG_BACK_DOWN: AtomicBool = AtomicBool::new(false);
 static UI_EXT_CONFIG_DESC: AtomicUsize = AtomicUsize::new(0);
 static HOOKS_FLYOUT_DESC: AtomicUsize = AtomicUsize::new(0);
 static UI_EXT_FLYOUT_DESC: AtomicUsize = AtomicUsize::new(0);
 static NEXT_HOOK_MENU_HASH: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0xD000_0000);
 static REGISTERED_HOOK_MENUS: std::sync::Mutex<Vec<RegisteredHookMenu>> = std::sync::Mutex::new(Vec::new());
 static HOOK_CONFIG_SCREEN_DESCS: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+static SETTINGS_DESC_CACHE: std::sync::Mutex<Vec<(u32, usize)>> =
+    std::sync::Mutex::new(Vec::new());
+
+/// Returns (building and caching if needed) the native settings screen descriptor for `screen_id`.
+pub unsafe fn get_or_build_settings_screen_desc(screen_id: u32) -> usize {
+    if screen_id == 0 {
+        return 0;
+    }
+    if let Ok(cache) = SETTINGS_DESC_CACHE.lock() {
+        if let Some(&(_, desc)) = cache.iter().find(|&&(id, _)| id == screen_id) {
+            return desc;
+        }
+    }
+    let Ok(reg) = registry().lock() else {
+        return 0;
+    };
+    let desc = build_settings_screen_desc(&reg, screen_id, false);
+    drop(reg);
+    if desc != 0 {
+        if let Ok(mut cache) = SETTINGS_DESC_CACHE.lock() {
+            cache.push((screen_id, desc));
+        }
+        if let Ok(mut descs) = HOOK_CONFIG_SCREEN_DESCS.lock() {
+            if !descs.contains(&desc) {
+                descs.push(desc);
+            }
+        }
+    }
+    desc
+}
 
 #[derive(Clone)]
 struct RegisteredHookMenu {
@@ -80,6 +111,11 @@ unsafe fn ensure_hook_menu_built(reg: &MenuRegistry, item: &mut RegisteredHookMe
     let mut nodes = Vec::new();
     if item.config_screen_id != 0 {
         let config_screen_desc = build_settings_screen_desc(reg, item.config_screen_id, false);
+        if let Ok(mut cache) = SETTINGS_DESC_CACHE.lock() {
+            if !cache.iter().any(|&(id, _)| id == item.config_screen_id) {
+                cache.push((item.config_screen_id, config_screen_desc));
+            }
+        }
         if let Ok(mut descs) = HOOK_CONFIG_SCREEN_DESCS.lock() {
             if !descs.contains(&config_screen_desc) {
                 descs.push(config_screen_desc);
@@ -236,7 +272,32 @@ static mut ORIG_CONTROLS_TITLES: [u32; 10] = [0; 10];
 static ORIG_CONTROLS_SAVED: AtomicBool = AtomicBool::new(false);
 
 static PE_ORIG_ARR_PTR: AtomicUsize = AtomicUsize::new(0);
+static PE_ORIG_CNT: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(10);
 static PE_CUSTOM_ARR_PTR: AtomicUsize = AtomicUsize::new(0);
+
+#[no_mangle]
+pub static LOC_STRING_CHAIN_NEXT: AtomicUsize = AtomicUsize::new(0);
+#[no_mangle]
+pub static SETTINGS_ROWS_CHAIN_NEXT: AtomicUsize = AtomicUsize::new(0);
+
+/// Detects if another mod has already installed an inline `E9 rel32` (or `EB F9` hotpatch)
+/// jump at `addr`, returning the existing hook target address so we can chain to it cleanly
+/// instead of clobbering the other mod's hook.
+unsafe fn detect_existing_jmp_target(addr: usize) -> usize {
+    let b0 = *(addr as *const u8);
+    if b0 == 0xE9 {
+        let rel = *((addr + 1) as *const i32);
+        return (addr + 5).wrapping_add(rel as isize as usize);
+    }
+    if b0 == 0xEB && *((addr + 1) as *const u8) == 0xF9 {
+        let pre = addr.wrapping_sub(5);
+        if *(pre as *const u8) == 0xE9 {
+            let rel = *((pre + 1) as *const i32);
+            return addr.wrapping_add(rel as isize as usize);
+        }
+    }
+    0
+}
 
 struct PeCustomCategory {
     screen_id: u32,
@@ -296,13 +357,35 @@ pub unsafe fn rebuild_pe_category_table() {
     let include_ext = ext_enabled && ext_rows_len > 0;
 
     let mut cats = PE_CUSTOM_CATEGORIES.lock().unwrap();
+    let orig_cnt = PE_ORIG_CNT.load(Ordering::Acquire).max(1) as usize;
+    let orig_stock_cnt = orig_cnt.saturating_sub(1);
     let extra_cnt = (if include_ext { 1 } else { 0 }) + cats.len();
-    let total_cnt = 9 + extra_cnt + 1; // 9 stock + custom + 1 all-zero terminator
+
+    // If no custom Player Editor tabs are active, leave/restore the stock table untouched
+    // so other UI mods (e.g. FootlockerExt) see the original table pointer & count.
+    if extra_cnt == 0 {
+        PE_CUSTOM_ENTRY_PTR.store(0, Ordering::Release);
+        PE_CUSTOM_ARR_PTR.store(0, Ordering::Release);
+        let arr_u32 = pe_orig_arr as u32;
+        let cnt_u32 = orig_cnt as u32;
+        let _ = patch_memory((PE_DESC + 0x34) as *mut c_void, &arr_u32);
+        let _ = patch_memory((PE_DESC + 0x30) as *mut c_void, &cnt_u32);
+        let _ = win::scoreboard_log(
+            "menu_hook_core",
+            &format!(
+                "Player Editor category table kept stock (no custom tabs): cnt={} arr=0x{:08X}",
+                orig_cnt, arr_u32
+            ),
+        );
+        return;
+    }
+
+    let total_cnt = orig_stock_cnt + extra_cnt + 1; // existing stock/mod categories + ours + 1 all-zero terminator
 
     let pe_arr_buf = Box::leak(vec![0u8; total_cnt * PE_CAT_SIZE].into_boxed_slice());
-    std::ptr::copy_nonoverlapping(pe_orig_arr as *const u8, pe_arr_buf.as_mut_ptr(), 9 * PE_CAT_SIZE);
+    std::ptr::copy_nonoverlapping(pe_orig_arr as *const u8, pe_arr_buf.as_mut_ptr(), orig_stock_cnt * PE_CAT_SIZE);
 
-    let mut slot = 9usize;
+    let mut slot = orig_stock_cnt;
     if include_ext {
         let e = pe_arr_buf.as_mut_ptr().add(slot * PE_CAT_SIZE) as *mut u32;
         *e.add(0) = 0x88883000;
@@ -1048,11 +1131,141 @@ static LAST_PICKER_SCREEN: AtomicUsize = AtomicUsize::new(0);
 static LAST_REAL_SHOE_SCREEN: AtomicUsize = AtomicUsize::new(0);
 static CONFIG_ENTER_DOWN: AtomicBool = AtomicBool::new(false);
 
+#[repr(C)]
+struct KeyboardInput {
+    input_type: u32,
+    w_vk: u16,
+    w_scan: u16,
+    dw_flags: u32,
+    time: u32,
+    dw_extra_info: usize,
+    _pad: [u32; 2],
+}
+
 #[link(name = "user32")]
 extern "system" {
     fn GetAsyncKeyState(vkey: i32) -> i16;
     fn GetForegroundWindow() -> usize;
     fn GetWindowThreadProcessId(hwnd: usize, lpdw_process_id: *mut u32) -> u32;
+    fn SendInput(c_inputs: u32, p_inputs: *const KeyboardInput, cb_size: i32) -> u32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn LoadLibraryA(name: *const u8) -> usize;
+    fn GetProcAddress(module: usize, name: *const u8) -> usize;
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct XInputGamepad {
+    buttons: u16,
+    left_trigger: u8,
+    right_trigger: u8,
+    thumb_lx: i16,
+    thumb_ly: i16,
+    thumb_rx: i16,
+    thumb_ry: i16,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct XInputState {
+    packet_number: u32,
+    gamepad: XInputGamepad,
+}
+
+#[repr(C)]
+#[derive(Default)]
+struct JoyInfoEx {
+    size: u32,
+    flags: u32,
+    x: u32,
+    y: u32,
+    z: u32,
+    r: u32,
+    u: u32,
+    v: u32,
+    buttons: u32,
+    button_number: u32,
+    pov: u32,
+    reserved1: u32,
+    reserved2: u32,
+}
+
+type XInputGetStateFn = unsafe extern "system" fn(u32, *mut XInputState) -> u32;
+type JoyGetPosExFn = unsafe extern "system" fn(u32, *mut JoyInfoEx) -> u32;
+
+/// Polls connected XInput gamepads (slots 0..3) and falls back to `winmm.dll` `joyGetPosEx`
+/// for generic DirectInput/USB joysticks. Returns `(confirm_down, back_down)`.
+unsafe fn poll_gamepad_buttons() -> (bool, bool) {
+    static XINPUT_FN: std::sync::OnceLock<Option<XInputGetStateFn>> = std::sync::OnceLock::new();
+    static JOY_FN: std::sync::OnceLock<Option<JoyGetPosExFn>> = std::sync::OnceLock::new();
+
+    let xinput = *XINPUT_FN.get_or_init(|| {
+        for dll in [b"xinput1_4.dll\0".as_slice(), b"xinput1_3.dll\0", b"xinput9_1_0.dll\0"] {
+            let h = LoadLibraryA(dll.as_ptr());
+            if h != 0 {
+                let p = GetProcAddress(h, b"XInputGetState\0".as_ptr());
+                if p != 0 {
+                    return Some(std::mem::transmute::<usize, XInputGetStateFn>(p));
+                }
+            }
+        }
+        None
+    });
+
+    let mut confirm_down = false;
+    let mut back_down = false;
+    let mut any_xinput = false;
+
+    if let Some(get_state) = xinput {
+        const XINPUT_START: u16 = 0x0010;
+        const XINPUT_A: u16 = 0x1000;
+        const XINPUT_B: u16 = 0x2000;
+        for slot in 0..4u32 {
+            let mut st = XInputState::default();
+            if get_state(slot, &mut st) == 0 {
+                any_xinput = true;
+                if (st.gamepad.buttons & (XINPUT_START | XINPUT_A)) != 0 {
+                    confirm_down = true;
+                }
+                if (st.gamepad.buttons & XINPUT_B) != 0 {
+                    back_down = true;
+                }
+            }
+        }
+    }
+
+    if !any_xinput {
+        let joy = *JOY_FN.get_or_init(|| {
+            let h = LoadLibraryA(b"winmm.dll\0".as_ptr());
+            if h != 0 {
+                let p = GetProcAddress(h, b"joyGetPosEx\0".as_ptr());
+                if p != 0 {
+                    return Some(std::mem::transmute::<usize, JoyGetPosExFn>(p));
+                }
+            }
+            None
+        });
+        if let Some(joy_get) = joy {
+            const JOY_RETURNBUTTONS: u32 = 0x0000_0080;
+            // Button 1 (0x0001) + Start on Xbox-style (Button 8 = 0x0080) & PS/Logitech-style (Button 10 = 0x0200)
+            const DINPUT_CONFIRM_MASK: u32 = 0x0001 | 0x0080 | 0x0200;
+            for id in 0..4u32 {
+                let mut info = JoyInfoEx {
+                    size: std::mem::size_of::<JoyInfoEx>() as u32,
+                    flags: JOY_RETURNBUTTONS,
+                    ..Default::default()
+                };
+                if joy_get(id, &mut info) == 0 && (info.buttons & DINPUT_CONFIRM_MASK) != 0 {
+                    confirm_down = true;
+                }
+            }
+        }
+    }
+
+    (confirm_down, back_down)
 }
 
 unsafe fn is_game_window_focused() -> bool {
@@ -1686,6 +1899,41 @@ unsafe extern "C" fn picker_screen_trampoline() {
     );
 }
 
+/// Closes the CONFIG screen cleanly back to the Home Menu by sending a native hardware-scancode
+/// Escape key press/release on a short background delay so NBA 2K14 executes its exact native
+/// Back transition without popping to the Title Screen or corrupting screen state.
+unsafe fn close_config_screen_to_home(_screen: usize) {
+    let _ = win::scoreboard_log(
+        "menu_hook_core",
+        "CONFIG saved: scheduling native Escape key to return to Home Menu",
+    );
+    std::thread::spawn(|| {
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        unsafe {
+            if !is_game_window_focused() {
+                return;
+            }
+            let down = KeyboardInput {
+                input_type: 1, // INPUT_KEYBOARD
+                w_vk: 0x1B,    // VK_ESCAPE
+                w_scan: 0x01,  // hardware scan code for Esc
+                dw_flags: 0,
+                time: 0,
+                dw_extra_info: 0,
+                _pad: [0; 2],
+            };
+            let up = KeyboardInput {
+                dw_flags: 0x0002, // KEYEVENTF_KEYUP
+                ..down
+            };
+            let sz = std::mem::size_of::<KeyboardInput>() as i32;
+            SendInput(1, &down, sz);
+            std::thread::sleep(std::time::Duration::from_millis(40));
+            SendInput(1, &up, sz);
+        }
+    });
+}
+
 static IN_SAVE_MODAL: AtomicBool = AtomicBool::new(false);
 
 unsafe fn prompt_save_config_and_exit(msg: u32) -> bool {
@@ -1717,11 +1965,37 @@ unsafe fn prompt_save_config_and_exit(msg: u32) -> bool {
     }
 }
 
+unsafe fn invoke_screen_open_callbacks(screen_id: u32) {
+    if screen_id == 0 {
+        return;
+    }
+    let callbacks: Vec<(extern "C" fn(*mut c_void), *mut c_void)> = {
+        let Ok(reg) = registry().try_lock() else {
+            return;
+        };
+        reg.screen_open_callbacks
+            .iter()
+            .filter(|cb| cb.screen_id == screen_id)
+            .map(|cb| (cb.callback, cb.user_data))
+            .collect()
+    };
+    for (cb, ud) in callbacks {
+        cb(ud);
+    }
+}
+
 #[no_mangle]
 pub unsafe extern "C" fn on_examples_screen_msg_c(screen: usize, msg: u32) -> i32 {
     LAST_EXAMPLES_SCREEN.store(screen, Ordering::Relaxed);
     if IN_SAVE_MODAL.load(Ordering::Acquire) {
         return 0;
+    }
+    if msg == 1 {
+        let active_desc = active_screen_desc(screen);
+        if active_desc >= 0x00400000 {
+            let sid = *(active_desc as *const u32);
+            invoke_screen_open_callbacks(sid);
+        }
     }
     let focused = is_game_window_focused();
     if !focused {
@@ -1731,10 +2005,16 @@ pub unsafe extern "C" fn on_examples_screen_msg_c(screen: usize, msg: u32) -> i3
         return 0;
     }
 
-    let enter_down = (GetAsyncKeyState(0x0D) as u16 & 0x8000) != 0;
+    let (pad_confirm_down, pad_back_down) = poll_gamepad_buttons();
+    let enter_down = ((GetAsyncKeyState(0x0D) as u16 & 0x8000) != 0) || pad_confirm_down;
+    let back_key_down = ((GetAsyncKeyState(0x31) as u16 & 0x8000) != 0) // '1'
+        || ((GetAsyncKeyState(0x61) as u16 & 0x8000) != 0)              // Num1
+        || ((GetAsyncKeyState(0x1B) as u16 & 0x8000) != 0)              // Escape
+        || pad_back_down;                                               // XInput B
     if msg == 1 {
         CONFIG_ENTER_DOWN.store(enter_down, Ordering::Relaxed);
         CUSTOM_CONFIG_ENTER_DOWN.store(enter_down, Ordering::Relaxed);
+        GOOEY_CFG_BACK_DOWN.store(back_key_down, Ordering::Relaxed);
         return 0;
     }
 
@@ -1758,7 +2038,9 @@ pub unsafe extern "C" fn on_examples_screen_msg_c(screen: usize, msg: u32) -> i3
         let prev_enter = CONFIG_ENTER_DOWN.swap(enter_down, Ordering::Relaxed);
         let enter_pressed = enter_down && !prev_enter;
         if msg == 0x0B || msg == 0x0C || (msg != 2 && enter_pressed) {
-            let _ = prompt_save_config_and_exit(msg);
+            if prompt_save_config_and_exit(msg) {
+                close_config_screen_to_home(screen);
+            }
             return 1;
         }
         if msg == 0x0A || msg == 0x0D {
@@ -1801,7 +2083,9 @@ pub unsafe extern "C" fn on_examples_screen_msg_c(screen: usize, msg: u32) -> i3
             }
             return 1;
         }
-        if msg == 0x0A || msg == 0x0D {
+        let prev_back = GOOEY_CFG_BACK_DOWN.swap(back_key_down, Ordering::Relaxed);
+        let back_pressed = back_key_down && !prev_back;
+        if back_pressed || msg == 0x0A || msg == 0x0D || msg == 0x21 {
             CUSTOM_CONFIG_DESC.store(0, Ordering::Relaxed);
             CUSTOM_CONFIG_FIRST_LABEL.store(0, Ordering::Relaxed);
             CUSTOM_CONFIG_ENTER_DOWN.store(false, Ordering::Relaxed);
@@ -1814,7 +2098,9 @@ pub unsafe extern "C" fn on_examples_screen_msg_c(screen: usize, msg: u32) -> i3
             type SoundFn = unsafe extern "fastcall" fn(usize);
             let play_sound: SoundFn = std::mem::transmute(0x0055F8C0usize);
             play_sound(screen);
-            pop_picker_to_parent(screen);
+            type PopOneFn = unsafe extern "fastcall" fn(usize);
+            let pop_one: PopOneFn = std::mem::transmute(0x0056C2E0usize);
+            pop_one(screen);
             return 1;
         }
     }
@@ -1844,6 +2130,18 @@ pub unsafe extern "C" fn on_examples_screen_msg_c(screen: usize, msg: u32) -> i3
         if IN_SAVE_MODAL.load(Ordering::Acquire) || msg == 2 {
             return 0;
         }
+        if crate::gooey_menu::is_opened_from_gooey() {
+            let prev_back = GOOEY_CFG_BACK_DOWN.swap(back_key_down, Ordering::Relaxed);
+            let back_pressed = back_key_down && !prev_back;
+            if back_pressed || msg == 0x0A || msg == 0x0D || msg == 0x21 {
+                CONFIG_ENTER_DOWN.store(false, Ordering::Relaxed);
+                type SoundFn = unsafe extern "fastcall" fn(usize);
+                let play_sound: SoundFn = std::mem::transmute(0x0055F8C0usize);
+                play_sound(screen);
+                crate::gooey_menu::return_to_gooey_movie(screen);
+                return 1;
+            }
+        }
         let enter_pressed = enter_down && !CONFIG_ENTER_DOWN.swap(enter_down, Ordering::Relaxed);
         if msg == 0x0B || msg == 0x0C || enter_pressed {
             if !IN_SAVE_MODAL.swap(true, Ordering::AcqRel) {
@@ -1852,13 +2150,23 @@ pub unsafe extern "C" fn on_examples_screen_msg_c(screen: usize, msg: u32) -> i3
                     ModalButtonDef { label_hash: 0x88882503, button_id: 1 }, // YES
                     ModalButtonDef { label_hash: 0, button_id: 0 },
                 ];
-                let _ = show_native_modal_dialog_ex(0x88882502, NO_YES_BTNS.as_ptr());
+                let res = show_native_modal_dialog_ex(0x88882502, NO_YES_BTNS.as_ptr());
                 CONFIG_ENTER_DOWN.store(true, Ordering::Relaxed);
                 IN_SAVE_MODAL.store(false, Ordering::Release);
+                if res == 1 {
+                    if crate::gooey_menu::is_opened_from_gooey() {
+                        type SoundFn = unsafe extern "fastcall" fn(usize);
+                        let play_sound: SoundFn = std::mem::transmute(0x0055F8C0usize);
+                        play_sound(screen);
+                        crate::gooey_menu::return_to_gooey_movie(screen);
+                    } else {
+                        close_config_screen_to_home(screen);
+                    }
+                }
             }
             return 1;
         }
-        if msg == 0x0A || msg == 0x0D {
+        if msg == 0x0A || msg == 0x0D || msg == 0x21 {
             CONFIG_ENTER_DOWN.store(false, Ordering::Relaxed);
             return 0;
         }
@@ -2705,20 +3013,27 @@ pub unsafe fn install_dedicated_options_menu() {
     );
     HOOKS_FLYOUT_DESC.store(hooks_flyout, Ordering::Release);
 
-    // 4. Clone OPTIONS flyout array (10 original 0x58-byte items + 1 entry: item[10] = HOOKS)
-    let new_cnt = OPTIONS_ORIG_CNT + 1;
+    // 4. Clone current OPTIONS flyout array (preserving any items other mods already added) + 1 entry: HOOKS
+    let cur_opt_arr = *((OPTIONS_FLYOUT_DESC + 0x3C) as *const usize);
+    let cur_opt_cnt = *((OPTIONS_FLYOUT_DESC + 0x68) as *const u32) as usize;
+    let (src_arr, src_cnt) = if cur_opt_arr >= 0x00400000 && cur_opt_cnt >= OPTIONS_ORIG_CNT && cur_opt_cnt <= 64 {
+        (cur_opt_arr, cur_opt_cnt)
+    } else {
+        (OPTIONS_ORIG_ARR, OPTIONS_ORIG_CNT)
+    };
+    let new_cnt = src_cnt + 1;
     let arr_buf = Box::leak(vec![0u8; new_cnt * ITEM_SIZE].into_boxed_slice());
     std::ptr::copy_nonoverlapping(
-        OPTIONS_ORIG_ARR as *const u8,
+        src_arr as *const u8,
         arr_buf.as_mut_ptr(),
-        OPTIONS_ORIG_CNT * ITEM_SIZE,
+        src_cnt * ITEM_SIZE,
     );
 
-    let item10_ptr = arr_buf.as_mut_ptr().add(OPTIONS_ORIG_CNT * ITEM_SIZE);
+    let item10_ptr = arr_buf.as_mut_ptr().add(src_cnt * ITEM_SIZE);
     let arr_base = arr_buf.as_ptr() as usize;
     write_flyout_item(
         item10_ptr,
-        arr_base + OPTIONS_ORIG_CNT * ITEM_SIZE,
+        arr_base + src_cnt * ITEM_SIZE,
         &FlyoutNodeSpec {
             label_hash: 0x88880010,
             desc_hash: 0x88880110,
@@ -2741,11 +3056,13 @@ pub unsafe fn install_dedicated_options_menu() {
     // 6. Install custom sub-categories into Player Editor (0x010A96C0, arr=0x010A95A8, cnt=10+)
     const PE_DESC: usize = 0x010A96C0;
     let (pe_rows_ptr, pe_rows_len) = collect_settings_rows(&reg, 0x88883000, false);
-    if *((PE_DESC + 0x30) as *const u32) == 10 {
+    let cur_pe_cnt = *((PE_DESC + 0x30) as *const u32);
+    if cur_pe_cnt >= 10 && cur_pe_cnt <= 32 {
         let pe_orig_arr = *((PE_DESC + 0x34) as *const usize);
         if pe_orig_arr >= 0x00400000 && pe_orig_arr < 0x7FFF0000 {
             PE_CUSTOM_ROWS_PTR.store(pe_rows_ptr, Ordering::Release);
             PE_CUSTOM_ROWS_LEN.store(pe_rows_len, Ordering::Release);
+            PE_ORIG_CNT.store(cur_pe_cnt, Ordering::Release);
             PE_ORIG_ARR_PTR.store(pe_orig_arr, Ordering::Release);
             rebuild_pe_category_table();
             let pe_fn_u32 = pe_screen_trampoline as *const () as u32;
@@ -2777,6 +3094,26 @@ pub unsafe fn install_dedicated_options_menu() {
 pub unsafe extern "C" fn pe_build_custom_cat_c(entry: *mut u32) -> i32 {
     if entry.is_null() {
         return 0;
+    }
+    // Live-sync stock category descriptors (dwords 0..4, including +0x08 row-table pointer)
+    // from PE_ORIG_ARR_PTR so other UI mods (e.g. FootlockerExt patching 0x010A95FC/0x010A9604)
+    // that modify stock Player Editor tabs after menu_hook_core loaded remain 100% visible!
+    let custom_arr = PE_CUSTOM_ARR_PTR.load(Ordering::Acquire);
+    let orig_arr = PE_ORIG_ARR_PTR.load(Ordering::Acquire);
+    let orig_stock_cnt = PE_ORIG_CNT.load(Ordering::Acquire).saturating_sub(1) as usize;
+    let entry_addr = entry as usize;
+    if custom_arr != 0 && orig_arr != 0 && entry_addr >= custom_arr {
+        let off = entry_addr - custom_arr;
+        if off % 28 == 0 {
+            let slot = off / 28;
+            if slot < orig_stock_cnt {
+                let src = (orig_arr + slot * 28) as *const u32;
+                for i in 0..4 {
+                    *entry.add(i) = *src.add(i);
+                }
+                return 0;
+            }
+        }
     }
     let cat_id = *entry.add(2);
     if cat_id == 0x88883000 {
@@ -2936,6 +3273,12 @@ std::arch::global_asm!(
         pop edx
         pop ecx
 
+        mov eax, dword ptr [_LOC_STRING_CHAIN_NEXT]
+        test eax, eax
+        jz 20f
+        jmp eax
+
+    20:
         sub esp, 0x0c
         mov eax, [ecx + 0x10]
         push 0x0065FEC6
@@ -2960,13 +3303,16 @@ std::arch::global_asm!(
         pop edx
         pop ecx
 
+        mov eax, dword ptr [_SETTINGS_ROWS_CHAIN_NEXT]
+        test eax, eax
+        jz 21f
+        jmp eax
+
+    21:
         sub esp, 0x0c
         push ebx
         push ebp
-        xor ebp, ebp
-        push esi
-        push edi
-        push 0x00571B99
+        push 0x00571B95
         ret
 
     .global _detour_pe_build_cat
@@ -3122,18 +3468,31 @@ pub fn install_hooks() -> bool {
 
     let _ = win::scoreboard_log("menu_hook_core", "Installing native MENU_OPTION_ITEM hooks");
 
-    // Patch 0x0065FEC0 with 5-byte JMP to detour_loc_string_trampoline
+    // Patch 0x0065FEC0 with 5-byte JMP to detour_loc_string_trampoline (chaining any existing hook!)
     let target_addr = 0x0065FEC0 as *mut u8;
     let hook_addr = detour_loc_string_trampoline as *const () as usize;
     let rel_offset = (hook_addr as isize - (0x0065FEC0 + 5) as isize) as i32;
 
-    let mut patch_bytes = [0u8; 6];
-    patch_bytes[0] = 0xE9; // JMP rel32
-    patch_bytes[1..5].copy_from_slice(&rel_offset.to_le_bytes());
-    patch_bytes[5] = 0x90; // NOP
-
     unsafe {
-        if !patch_memory(target_addr as *mut c_void, &patch_bytes) {
+        let prev_loc = detect_existing_jmp_target(0x0065FEC0);
+        let ok_loc = if prev_loc != 0 && prev_loc != hook_addr {
+            LOC_STRING_CHAIN_NEXT.store(prev_loc, Ordering::Release);
+            let _ = win::scoreboard_log(
+                "menu_hook_core",
+                &format!("Chaining 0x0065FEC0 localization hook -> existing hook at 0x{:08X}", prev_loc),
+            );
+            let mut jmp5 = [0u8; 5];
+            jmp5[0] = 0xE9;
+            jmp5[1..5].copy_from_slice(&rel_offset.to_le_bytes());
+            patch_memory(target_addr as *mut c_void, &jmp5)
+        } else {
+            let mut patch_bytes = [0u8; 6];
+            patch_bytes[0] = 0xE9; // JMP rel32
+            patch_bytes[1..5].copy_from_slice(&rel_offset.to_le_bytes());
+            patch_bytes[5] = 0x90; // NOP
+            patch_memory(target_addr as *mut c_void, &patch_bytes)
+        };
+        if !ok_loc {
             let _ = win::scoreboard_log("menu_hook_core", "FAILED to patch 0x0065FEC0 for localization hook");
             return false;
         }
@@ -3141,15 +3500,25 @@ pub fn install_hooks() -> bool {
 
     let _ = win::scoreboard_log("menu_hook_core", "Successfully installed localization detour at 0x0065FEC0");
 
-    // Patch 0x00571B90 (9 bytes: 83 ec 0c 53 55 33 ed 56 57) with JMP to detour_draw_item_trampoline
+    // Patch ONLY 5 bytes at 0x00571B90 (83 ec 0c 53 55 = sub esp, 0x0c; push ebx; push ebp)
+    // so 0x00571B95..0x00571B98 (xor ebp, ebp; push esi; push edi) stays intact for other mods
+    // (like IAMGROOTSettings.asi) whose 5-byte trampoline jumps back to 0x00571B95!
     let rows_target = 0x00571B90usize;
     let rows_hook = detour_draw_item_trampoline as *const () as usize;
     let rows_rel = (rows_hook as isize - (rows_target + 5) as isize) as i32;
-    let mut rows_patch = [0x90u8; 9];
+    let mut rows_patch = [0u8; 5];
     rows_patch[0] = 0xE9;
     rows_patch[1..5].copy_from_slice(&rows_rel.to_le_bytes());
 
     unsafe {
+        let prev_rows = detect_existing_jmp_target(rows_target);
+        if prev_rows != 0 && prev_rows != rows_hook {
+            SETTINGS_ROWS_CHAIN_NEXT.store(prev_rows, Ordering::Release);
+            let _ = win::scoreboard_log(
+                "menu_hook_core",
+                &format!("Chaining 0x00571B90 settings rows hook -> existing hook at 0x{:08X}", prev_rows),
+            );
+        }
         if !patch_memory(rows_target as *mut c_void, &rows_patch) {
             let _ = win::scoreboard_log("menu_hook_core", "FAILED to patch 0x00571B90 for native settings rows");
         } else {

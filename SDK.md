@@ -10,7 +10,7 @@ Add `nba-menu-hook-sdk` to your plugin's `Cargo.toml`:
 
 ```toml
 [dependencies]
-nba-menu-hook-sdk = { path = "../sdk/rust" }
+nba-menu-hook-sdk = { path = "../menu-hook-sdk" }
 ```
 
 Connect to `menu_hook_core.asi` on a background thread (so load order never matters), allocate a collision-free screen ID, register controls, and register your entry under **`OPTIONS → HOOKS`**:
@@ -87,6 +87,9 @@ NBA 2K14 identifies every menu screen, option row, choice label, and modal text 
 | `open_config_screen(screen, title, ud, on_confirm, on_cancel)` | Opens a custom VCUI config screen with Enter/Escape callbacks. |
 | `open_config_screen_on(host, screen, title, ud, on_confirm, on_cancel)` | Opens a custom config screen on a specific native screen host pointer. |
 | `register_player_editor_category(screen, title)` | Adds a custom tab to Player Editor (`< VITALS ... >`). |
+| `add_gooey_menu_item(movie_id, insert_before_label_hash, label, target_screen)` | Injects a custom button into a native Gooey menu scene (e.g. Blacktop landing `0x16DC10C6`) directly above the item matching `insert_before_label_hash` (e.g. `EXIT = 0xCF347CC5`) and pushes `target_screen` when selected. |
+| `update_choice_items(option_id, choices)` | Dynamically replaces the selectable choices of an existing custom choice option at runtime. |
+| `on_screen_open(screen, callback)` | Registers a callback fired whenever a custom/hook settings screen opens (`msg == 1`). |
 | `pe_player_ptr()` | Returns the active Player Editor player record pointer (or null). |
 | `refresh_pe_preview()` | Triggers a live 3D player model preview refresh in Player Editor. |
 | `show_modal(body_text)` | Shows a native modal dialog with the given UTF-8 body text. |
@@ -109,7 +112,7 @@ NBA 2K14 identifies every menu screen, option row, choice label, and modal text 
 
 ## C / C++ Single-Header SDK (`ui_extensions.h`)
 
-For C and C++ plugins, drop [`sdk/c/ui_extensions.h`](sdk/c/ui_extensions.h) into your project and call `uiext_load(&api)` at runtime — no `.lib` import library required.
+For C and C++ plugins, drop [`menu-hook-sdk/ui_extensions.h`](menu-hook-sdk/ui_extensions.h) into your project and call `uiext_load(&api)` at runtime — no `.lib` import library required.
 
 All exports use `extern "C"` (`__cdecl`) calling convention and can also be loaded manually via `GetModuleHandleW(L"menu_hook_core.asi")` + `GetProcAddress`:
 
@@ -148,4 +151,29 @@ bool nba2k14_menu_register_hook_menu_ex(
 bool nba2k14_menu_register_pe_category(uint32_t screen_id, const uint16_t* title_utf16, size_t title_len);
 void* nba2k14_menu_get_pe_player_ptr(void);
 bool nba2k14_menu_refresh_pe_preview(void);
+
+bool nba2k14_menu_register_gooey_menu_item(
+    uint32_t movie_id,
+    uint32_t insert_before_label_hash,
+    const uint16_t* label_utf16,
+    size_t label_len,
+    uint32_t target_screen_id
+);
+bool nba2k14_menu_update_choice_items(uint32_t option_id, size_t choice_count, const uint16_t* const* choices_utf16);
+bool nba2k14_menu_register_screen_open_callback(uint32_t screen_id, void* user_data, void (*callback)(void*));
 ```
+
+---
+
+## Runtime Gooey Menu Injection & Back-Key Navigation Notes
+
+NBA 2K14's Gooey menu scenes (stored in `gooeyfrontend.iff`, hosted by screen descriptor `0x00F92D78`) pre-allocate vertical button slots (`type_hash = 0xA87C0588`) inside an active menu container (`type_hash = 0x48E3CAD5`). Unused slots remain in the scene tree with `0xB50DD1C5 = 0` (hidden) and `0x6252FDFF = 0x42CDF2AF` (disabled).
+
+### How `add_gooey_menu_item` Works (`menu-hook-core/src/gooey_menu.rs`)
+1. **Scene Injection (`0x00F92AFC` → `0x00B36460` update slot)**: When the target Gooey `movie_id` (e.g. `0x16DC10C6` for Blacktop Landing) is active in `[0x01378138]` / `[0x0137813C]`, `menu_hook_core` walks the `0xA87C0588` button slots, finds the slot whose text child (`0xE212C83A`, property `0x429EE6D1`) matches `insert_before_label_hash` (e.g. `0xCF347CC5` for `EXIT`), activates the next hidden slot (`0xB50DD1C5 = 1`), shifts the target slot down into it, and writes the custom label hash and `target_screen_id` (`0x575D501F`) into the vacated slot.
+2. **Screen Resolution (`0x00B36C80` `LookupScreenDesc` 6-byte detour)**: Gooey handles Space, Enter, gamepad, and mouse clicks natively and resolves the target screen hash via `0x00B36C80`. The detour resolves registered custom `target_screen_id` hashes to their native settings screen descriptors, forces `PushScreen` (`[0x01378168] = 0x00B366A0`), and ensures Blacktop's shifted `EXIT` (`0xC2EE8EFB`) sets `[0x0134D524] = 1` so `0x00F6B348` exits cleanly to the Main Menu.
+3. **Bypassing the Main Menu Flyout on `1` / `Num1` / `Esc`**:
+   - On PC, pressing `1` is intercepted by the outer Main Menu flyout shortcut before `0x00580EA0` sees `msg 0x0A`, and leaving `0x00F92D78` runs `msg 0x05` (`0x00B36610`) which unloads the Gooey movie.
+   - To return cleanly without showing the Main Menu flyout, `on_examples_screen_msg_c` polls `VK_1` (`0x31`), `VK_NUMPAD1` (`0x61`), and `VK_ESCAPE` (`0x1B`) on edge trigger:
+     - **Gooey-launched `CONFIG` screens** call `OpenGooeyMovie` (`0x00B36B50(screen, movie_id, 0, 0xD946357B, 0x148)`) to transition directly back to the originating Gooey menu (e.g. Blacktop `1v1..5v5 / CONFIG / EXIT`).
+     - **Pre-game / custom config screens (`open_config_screen_on`)** invoke `on_cancel` and call `pop_picker_to_parent(screen)` (`0x0056C2E0`), returning directly to the underlying screen (e.g. Blacktop player selection, retaining all selected players).

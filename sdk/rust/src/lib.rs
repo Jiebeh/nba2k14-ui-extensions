@@ -164,6 +164,8 @@ pub struct NativeHeaderDesc {
 type FnRegisterToggle = unsafe extern "C" fn(*const NativeToggleDesc) -> bool;
 type FnRegisterSlider = unsafe extern "C" fn(*const NativeSliderDesc) -> bool;
 type FnRegisterChoice = unsafe extern "C" fn(*const NativeChoiceDesc) -> bool;
+type FnUpdateChoiceItems = unsafe extern "C" fn(u32, usize, *const *const u16) -> bool;
+type FnRegisterScreenOpenCallback = unsafe extern "C" fn(u32, *mut c_void, extern "C" fn(*mut c_void)) -> bool;
 type FnRegisterHeader = unsafe extern "C" fn(*const NativeHeaderDesc) -> bool;
 type FnSetOptionVisible = unsafe extern "C" fn(u32, bool) -> bool;
 type FnOverrideSliderBounds = unsafe extern "C" fn(u32, i32, i32, i32) -> bool;
@@ -212,6 +214,7 @@ type FnRegisterHookMenuEx = unsafe extern "C" fn(
 type FnRegisterPeCategory = unsafe extern "C" fn(u32, *const u16, usize) -> bool;
 type FnGetPePlayerPtr = unsafe extern "C" fn() -> *mut c_void;
 type FnRefreshPePreview = unsafe extern "C" fn() -> bool;
+type FnRegisterGooeyMenuItem = unsafe extern "C" fn(u32, u32, *const u16, usize, u32) -> bool;
 type FnAllocOptionId = unsafe extern "C" fn() -> u32;
 type FnAllocScreenId = unsafe extern "C" fn(*const i8, *const i8) -> u32;
 type FnGetVersion = unsafe extern "C" fn() -> u32;
@@ -220,6 +223,8 @@ struct CoreExports {
     register_toggle: FnRegisterToggle,
     register_slider: FnRegisterSlider,
     register_choice: FnRegisterChoice,
+    update_choice_items: Option<FnUpdateChoiceItems>,
+    register_screen_open_callback: Option<FnRegisterScreenOpenCallback>,
     register_header: Option<FnRegisterHeader>,
     set_option_visible: FnSetOptionVisible,
     override_slider_bounds: FnOverrideSliderBounds,
@@ -236,6 +241,7 @@ struct CoreExports {
     get_pe_player_ptr: Option<FnGetPePlayerPtr>,
     #[allow(dead_code)]
     refresh_pe_preview: Option<FnRefreshPePreview>,
+    register_gooey_menu_item: Option<FnRegisterGooeyMenuItem>,
     alloc_option_id: Option<FnAllocOptionId>,
     alloc_screen_id: Option<FnAllocScreenId>,
     get_version: FnGetVersion,
@@ -286,6 +292,11 @@ fn get_core() -> Result<&'static CoreExports, &'static str> {
             register_toggle: resolve!("nba2k14_menu_register_toggle", FnRegisterToggle),
             register_slider: resolve!("nba2k14_menu_register_slider", FnRegisterSlider),
             register_choice: resolve!("nba2k14_menu_register_choice", FnRegisterChoice),
+            update_choice_items: resolve_opt!("nba2k14_menu_update_choice_items", FnUpdateChoiceItems),
+            register_screen_open_callback: resolve_opt!(
+                "nba2k14_menu_register_screen_open_callback",
+                FnRegisterScreenOpenCallback
+            ),
             register_header: resolve_opt!("nba2k14_menu_register_header", FnRegisterHeader),
             set_option_visible: resolve!("nba2k14_menu_set_option_visible", FnSetOptionVisible),
             override_slider_bounds: resolve!("nba2k14_menu_override_slider_bounds", FnOverrideSliderBounds),
@@ -299,6 +310,10 @@ fn get_core() -> Result<&'static CoreExports, &'static str> {
             register_pe_category: resolve_opt!("nba2k14_menu_register_pe_category", FnRegisterPeCategory),
             get_pe_player_ptr: resolve_opt!("nba2k14_menu_get_pe_player_ptr", FnGetPePlayerPtr),
             refresh_pe_preview: resolve_opt!("nba2k14_menu_refresh_pe_preview", FnRefreshPePreview),
+            register_gooey_menu_item: resolve_opt!(
+                "nba2k14_menu_register_gooey_menu_item",
+                FnRegisterGooeyMenuItem
+            ),
             alloc_option_id: resolve_opt!("nba2k14_menu_alloc_option_id", FnAllocOptionId),
             alloc_screen_id: resolve_opt!("nba2k14_menu_alloc_screen_id", FnAllocScreenId),
             get_version: resolve!("nba2k14_menu_get_version", FnGetVersion),
@@ -352,6 +367,52 @@ impl MenuHook {
             Ok(())
         } else {
             Err("Failed to update option visibility")
+        }
+    }
+
+    /// Dynamically replaces the selectable choice labels for an existing custom choice option.
+    pub fn update_choice_items(&self, option_id: OptionId, choices: &[&str]) -> Result<(), &'static str> {
+        let core = get_core()?;
+        let Some(func) = core.update_choice_items else {
+            return Err("menu_hook_core.asi does not export nba2k14_menu_update_choice_items");
+        };
+        if choices.is_empty() {
+            return Err("Choice list must not be empty");
+        }
+        let wide_choices: Vec<Vec<u16>> = choices
+            .iter()
+            .map(|s| win::wide(std::ffi::OsStr::new(s)))
+            .collect();
+        let choice_ptrs: Vec<*const u16> = wide_choices.iter().map(|w| w.as_ptr()).collect();
+        if unsafe { func(option_id, choice_ptrs.len(), choice_ptrs.as_ptr()) } {
+            Ok(())
+        } else {
+            Err("Core rejected choice item update")
+        }
+    }
+
+    /// Registers a callback invoked whenever a custom/hook settings screen is opened (`msg == 1`).
+    pub fn on_screen_open<F>(&self, screen: ScreenId, callback: F) -> Result<(), &'static str>
+    where
+        F: FnMut() + Send + 'static,
+    {
+        let core = get_core()?;
+        let Some(func) = core.register_screen_open_callback else {
+            return Err("menu_hook_core.asi does not export nba2k14_menu_register_screen_open_callback");
+        };
+        struct OpenCbCtx<F> {
+            callback: F,
+        }
+        let ctx = Box::into_raw(Box::new(OpenCbCtx { callback }));
+        extern "C" fn trampoline<F: FnMut()>(ctx: *mut c_void) {
+            let data = unsafe { &mut *(ctx as *mut OpenCbCtx<F>) };
+            (data.callback)();
+        }
+        if unsafe { func(screen.id(), ctx as *mut c_void, trampoline::<F>) } {
+            Ok(())
+        } else {
+            let _ = unsafe { Box::from_raw(ctx) };
+            Err("Core rejected screen-open callback registration")
         }
     }
 
@@ -505,6 +566,30 @@ impl MenuHook {
         let Ok(core) = get_core() else { return false; };
         let Some(func) = core.refresh_pe_preview else { return false; };
         unsafe { func() }
+    }
+
+    /// Injects a custom button into a native Gooey menu scene (e.g. Blacktop landing `0x16DC10C6`),
+    /// inserting it directly above the existing item matching `insert_before_label_hash`
+    /// (e.g. `EXIT = 0xCF347CC5`) and pushing `target_screen` when selected.
+    pub fn add_gooey_menu_item(
+        &self,
+        movie_id: u32,
+        insert_before_label_hash: u32,
+        label: &str,
+        target_screen: ScreenId,
+    ) -> bool {
+        let Ok(core) = get_core() else { return false; };
+        let Some(func) = core.register_gooey_menu_item else { return false; };
+        let wide: Vec<u16> = label.encode_utf16().chain(std::iter::once(0)).collect();
+        unsafe {
+            func(
+                movie_id,
+                insert_before_label_hash,
+                wide.as_ptr(),
+                wide.len() - 1,
+                target_screen.id(),
+            )
+        }
     }
 }
 
